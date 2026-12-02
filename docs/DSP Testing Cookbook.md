@@ -4,13 +4,15 @@
 
 This is a list of test ideas that you can use whEn coming up with test suites for your DSP projects. It's based on recurrent test cases and patterns I've found myself doing while doing automated tests for my clients' projects. I'll keep updating the article as HART evolves, and also as I discover useful ways to test various DSP algorithms.
 
+This article will focus on effects, although some of these test cases can be transferable to synths or samples, assuming your device under test is a `hart::Signal` instead of `hart::DSP`, and the input is some sort of MIDI-like message or a sequence.
+
 **Examples note:** While HART is strictly C++11 compatible, I'll let myself use more modern C++ features in examples in this article, to keep things more neat and readable.
 
 # Effect agnostic tests
 
 There's a number of tests you can do, that fit pretty much any type of effect.
 
-If you're familiar with [pluginval](https://github.com/Tracktion/pluginval) (and I hope you are!), it's a good example of a set of such tests. It doesn't really care what your plugin does. Your plugin crashes when passed a 0-sized block? It doesn't update a parameter when asked to do so? It's cooked then, and it doesn't matter whether it's a multi-band compressor or a Pultec EQ modeler.
+If you're working on audio plugins and familiar with [pluginval](https://github.com/Tracktion/pluginval) (and I hope you are!), it's a good example of a set of such tests. It doesn't really care what your plugin does. Your plugin crashes when passed a 0-sized block? It doesn't update a parameter when asked to do so? It's cooked then, and it doesn't matter whether it's a multi-band compressor or a Pultec EQ modeler.
 
 Same idea with tests that involve rendering audio, and actually checking the audio (unlike aforementioned pluginval). Before you even think of diving into checking whether your compressor has a correct ratio, or whether your EQ changes the spectrum in a correct way, you might want to do a few rudimentary tests to make sure if your DSP code is even ready for more in-depth testing.
 
@@ -51,6 +53,8 @@ HART_TEST ("Silence in - Silence out")
 
 It's also a good example of how you can take advantage of function-based matchers and built-in \ref Metrics to create highly-customized matchers like this ZCR check.
 
+For synths and samplers, it's a pretty similar, just replace "silence in the input audio" with "empty MIDI input".
+
 ## Outputs audio
 
 If a previous test passes, it's good news - unless your DSP always outputs silence, regardless of the input. To ensure it's not the case, it's a good idea to play something through it, and check if it's not outputting silence, when it's supposed to produce some meaningful audio.
@@ -66,6 +70,8 @@ HART_TEST ("Outputs audio")
         .process();
 }
 ```
+
+Obviously, there are some exceptions to this expectation - like noise gates with quiet inputn signal, or an effect that has muted audio by default.
 
 ## Modifies audio
 
@@ -141,6 +147,12 @@ HART_TEST ("Modifies audio - ESR method")
 ```
 
 Using ESR and correlation also lets gives you a quantitative way to express how different you expect the output to be from the input.
+
+With some types of effects, it actually turns into a pair of tests - "Modifies audio when X" and "Doesn't modify audio when Y". Say, a generic compressor probably should not modify audio (in a noticeable way) when signal is below threshold, or pitch shifter would not modify audio when pitch shift set to zero. Also, 0% wet 100% dry situations. So you might want to test your effect in both states.
+
+## Doesn't modify audio when dry/wet is set to 100% dry
+
+For effects that have a dry/wet mix control, it's a good idea to verify that 100% dry signal in indeed dry. If your dry/wet mixer is latency-aware, you can use cross-correlation (`hart::max_cross_correlation()`), or just nudge the reference signal with `hart::TimeShift`, if the latency is known. 
 
 ## Same settings - Same output
 
@@ -227,36 +239,27 @@ HART_TEST ("Same settings - Same output")
 What if one of the controls doesn't do anything? It's easy to miss if you have a lot of them. Here's a test ripped from one of my projects:
 
 ```cpp
-HART_TEST ("CoreDSP Basics - Density control alters audio")
+HART_PARAMETRISED_TEST ("CoreDSP Basics - Density control alters audio")
 {
-    using AudioBuffer = hart::AudioBuffer<float>;
+    std::pair<double, double> densityChange = HART_GENERATE_VALUE {
+        std::make_pair (0.0, 100.0),
+        std::make_pair (40.0, 60.0),
+        std::make_pair (50.0, 51.0)
+    );
 
-    std::array<std::pair<double, double>, 3> densityChanges = {{
-        {0.0, 100.0},
-        {40.0, 60.0},
-        {50.0, 51.0}
-    }};
+    const AudioBuffer bufferA = processAudioWith (CoreDspHartWrapper())
+        .withValue (CoreDspHartWrapper::density, densityChange.first)
+        .withInputSignal (SineWave())
+        .inStereo()
+        .processAndGetOutputAudio();
 
-    for (auto [densityA, densityB] : densityChanges)
-    {
-        AudioBuffer bufferA;
-        processAudioWith (CoreDspHartWrapper())
-            .withValue (CoreDspHartWrapper::density, densityA)
-            .withInputSignal (SineWave())
-            .inStereo()
-            .saveOutputTo (bufferA)
-            .process();
+    const AudioBuffer bufferB = processAudioWith (CoreDspHartWrapper())
+        .withValue (CoreDspHartWrapper::density, densityChange.second)
+        .withInputSignal (SineWave())
+        .inStereo()
+        .processAndGetOutputAudio();
 
-        AudioBuffer bufferB;
-        processAudioWith (CoreDspHartWrapper())
-            .withValue (CoreDspHartWrapper::density, densityB)
-            .withInputSignal (SineWave())
-            .inStereo()
-            .saveOutputTo (bufferB)
-            .process();
-
-        HART_EXPECT_NOT_EQUAL (bufferA, bufferB);
-    }
+    HART_EXPECT_NOT_EQUAL (bufferA, bufferB);
 }
 ```
 
@@ -306,6 +309,8 @@ HART_TEST ("SomeParam alters audio")
 Since we need to render 2 different pieces of audio with different configuration of the DSP instance, constructing a usual test runner via `processAudioWith()` just to capture the audio to buffer instances may seem a bit cumbersome. For such scenarios, HART provides you a way to take full control over your test case, and express your test case as a more traditional unit test.
 
 There's a bit at the top querying hart::CLIConfig - this lets you change sample rate, block size and duration via CLI arguments, rather than hard-coding them. But you can just hard-code them, of course, if it suits you.
+
+Note that cases with tiniest param value changes can be brittle - sometimes nudging value just a little bit doesn't do much, or doesn't do much in a specific part of the value's range. While technically, failing this sort of test is a smell, even valid do this quite often, so it's okay to relax the conditions for such algos.
 
 ## No denormals
 
@@ -438,6 +443,10 @@ HART_TEST ("Mono in - Mono out")
 }
 ```
 
+## Increasing SomeParameter increases stereo width
+
+While we're on the topic of stereo width, some effects tend to add more stereo information, as some parameter increases or decreases. For example, reverb dry/wet mix, or, obviously enough, some widener's width. You can throw in a test for this as well.
+
 ## Reported latency is correct
 
 If the plugin reports it latency incorrectly to the DAW, it's pretty much impossible to notice it when you just listening your plugin in solo. It only reveals itself in a session with a bunch of audio tracks and various plugins, once PDC kicks in. And even then, you might not catch it. Or it can happen to some of your plugin's internal DSP chain components, and is especially pesky when you have latency-aware dry/wet mixers.
@@ -561,12 +570,130 @@ Under the hood, it calculates cross-correlation between input and output signal.
 
 # Effect specific tests
 
-Detailed examples are coming eventually, but here's a few test case titles to give you some ideas:
+##  Compressor - Does nothing below threshold
 
-- Compressor - Does nothing above threshold
-- Compressor - Attenuates above threshold
-- Compressor - Ratio is correct
-- Compressor - Reported gain reduction is correct
+Before we test actual compression, we want to check if it does nothing when it should indeed do nothing. "Does nothing" can be expressed in multiple ways mathematically, here we're just checking sample peaks. But you can also do `EqualsTo`, or `esr()`, `max_cross_correlation()`, or whatever other expression you come up with.
+
+```cpp
+HART_PARAMETRISED_TEST ("Compressor - Does nothing below threshold")
+{
+    const double thresholdDb = HART_GENERATE_VALUE (-10_dB, -6_dB, -0_dB);
+    const double undershootDb = HART_GENERATE_VALUE (10_dB, 1_dB, 0.1_dB);
+    const double inputLevelDb = thresholdDb - halfKneeDb - undershootDb;
+
+    processAudioWith (MyCompressor())
+        .withValue ("Threshold", thresholdDb)
+        .withInputSignal (SineWave() >> GainDb (inputLevelDb))
+        .inStereo()
+        .expectTrue (PeaksAt (inputLevelDb))
+        .process();
+}
+```
+
+If your compressor does other things besides compression - say, it adds saturation as well, as they often do - consider designing your compressor in a way where those two things be separated, so you can perform proper unit testing, and then do some basic sanity tests at "compressor + saturation" level.
+
+##  Compressor - Attenuates above threshold
+
+It's why we use compressors, isn't it? In this test, we don't care how many decibels of gain reduction it should do, or is the ratio correct. One small expectation at a time. If output peaks below the input, then it's probably compressing. Unless it has some negative constant output gain, but this should be expressed and validated in the previous test.
+
+```cpp
+HART_TEST ("Compressor - Attenuates above threshold")
+{
+    constexpr double inputSignalFrequencyHz = 1000_Hz;
+    const double skipAttackSeconds = roundToIntegerNumberOfCycles (inputSignalFrequencyHz, attackSeconds * 5);
+
+    const double thresholdDb = HART_GENERATE_VALUE (-10_dB, -6_dB, -0_dB);
+    const double overshootDb = HART_GENERATE_VALUE (10_dB, 1_dB, 0.1_dB);
+    const double inputLevelDb = thresholdDb + overshootDb;
+
+    processAudioWith (MyCompressor()))
+        .withValue ("Threshold", thresholdDb)
+        .withInputSignal (SineWave() >> GainDb (inputLevelDb))
+        .withWarmUp (skipAttackSeconds)  // Let the attack settle
+        .inStereo()
+        .expectTrue (PeaksBelow (inputLevelDb))
+        .process();
+}
+```
+
+## Compressor - Ratio is correct
+
+If we imagine compressor's Output level vs output level chart (in dB), above the knee the curve is linear, predictable, and reflects the target ratio. This tests checks this slope.
+
+```cpp
+HART_TEST ("Glue Compressor - Gain slope above the knee")
+{
+    using hart::samplePeak;
+
+    constexpr double thresholdDb = -6_dB;
+    constexpr double ratio = 3.0;
+    constexpr double expectedSlope = 1.0 / ratio;
+
+    constexpr double inputLevelADb = +4_dB; // Assuming it's safely above knee
+    constexpr double inputLevelBDb = +6_dB;
+
+    constexpr double inputSignalFrequencyHz = 1000_Hz;
+    const double skipAttackSeconds = roundToIntegerNumberOfCycles (inputSignalFrequencyHz, attackSeconds * 5);
+
+    const AudioBuffer audioA = processAudioWith (MyCompressor())
+        .withValue ("Threshold", thresholdDb)
+        .withValue ("Ratio", ratio)
+        .withInputSignal (SineWave() >> GainDb (inputLevelADb))
+        .withDuration (skipAttackSeconds)
+        .processAndGetOutputAudio();
+
+    const AudioBuffer audioB = processAudioWith (MyCompressor())
+        .withValue ("Threshold", thresholdDb)
+        .withValue ("Ratio", ratio)
+        .withInputSignal (SineWave() >> GainDb (inputLevelBDb))
+        .withDuration (skipAttackSeconds)
+        .processAndGetOutputAudio();
+
+    const double outputPeakADb = samplePeak (audioA).get();
+    const double outputPeakBDb = samplePeak (audioB).get();
+    const double observedSlope = (outputPeakBDb - outputPeakADb) / (inputLevelBDb - inputLevelADb);
+
+    HART_EXPECT_FLOAT_EQ (observedSlope, expectedSlope, 0.001));
+}
+```
+
+You can also make a similar test to check ratio inside the knee. Here, the appropriate expectation is "observed ratio is somewhere between 1:1 and target ratio".
+
+## Compressor - Gain reduction
+
+We can predict GR, if we know input level, threshold and ratio. This test can be perform in many different ways, here's just one of these.
+
+```cpp
+HART_TEST ("Compressor - Has correct gain reduction above the knee")
+{
+    // For signal levels above the knee, we can predict exact amount of
+    // gain reduction, so this is what we check here.
+
+    constexpr double thresholdDb = -6_dB;
+    constexpr double inputLevelDb = thresholdDb + 12_dB;
+    constexpr double inputSignalFrequencyHz = 1000_Hz;
+    const double skipAttackSeconds = roundToIntegerNumberOfCycles (inputSignalFrequencyHz, attackSeconds * 5);
+
+    const double ratio = HART_GENERATE_VALUE (1.6, 3.0, 5.5);
+    const double expectedOutputDb = thresholdDb + (inputLevelDb - thresholdDb) / ratio;
+
+    auto glueCompressorAfterAttackHasSettled = processAudioWith (GlueCompressorHartWrapper())
+        .withValue ("Threshold", thresholdDb)
+        .withValue ("Ratio", ratio)
+        .withInputSignal (SineWave() >> GainDb (inputLevelDb))
+        .inStereo()
+        .withWarmUp (skipAttackSeconds)
+        .expectTrue (PeaksAt (expectedOutputDb))
+        .process();
+}
+```
+
+You can also use `hart::DC` signal, `hart::NyquistSignal` or even `hart::BinaryNoise` as input stimulus as well, or measure RMS instead or sample peak level.
+
+If your compressor reports gain reduction value (as they often to for metering), you can use a similar test to validate this reported GR value against observed one.
+
+
+
 - Dry/wet - 100% dry
 - Limiter - Doesn't peak above threshold
 - Limiter - Reasonable true peaks
