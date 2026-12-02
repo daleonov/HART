@@ -1,7 +1,13 @@
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <utility>
+
 #include "hart.hpp"
 
 HART_DECLARE_ALIASES_FOR_FLOAT;
 HART_DECLARE_ALIASES_FOR_UNITS;
+using AudioBuffer = hart::AudioBuffer<float>;
 using hart::Loop;
 using hart::decibelsToRatio;
 
@@ -598,4 +604,232 @@ HART_PARAMETRISED_TEST ("Signal - Binary Noise - Is deterministic")
 
     HART_EXPECT_EQ (bufferA, bufferB)
         << "Identical seeds produce identical signal realisations";
+}
+
+HART_TEST_WITH_TAGS ("VelvetNoise emits only -1, 0, and +1", "[Signals][VelvetNoise]")
+{
+    using AudioBuffer = hart::AudioBuffer<float>;
+
+    processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise())
+        .inStereo()
+        .expectTrue (
+            [] (const AudioBuffer& output)
+            {
+                for (size_t channel = 0; channel < output.getNumChannels(); ++channel)
+                {
+                    const auto* channelData = output[channel];
+                    const bool allValuesAreCorrect = std::all_of (
+                        channelData,
+                        channelData + output.getNumFrames(),
+                        [] (float v) { return v == -1.0f || v == 0.0f || v == 1.0f; }
+                    );
+
+                    if (! allValuesAreCorrect)
+                        return false;
+                }
+                return true;
+            },
+            "Every sample is value is either -1, 0, or +1"
+        )
+        .process();
+}
+
+HART_TEST_WITH_TAGS ("VelvetNoise peaks at unity gain", "[Signals][VelvetNoise]")
+{
+    processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise())
+        .expectTrue (PeaksAt (0_dB))
+        .process();
+}
+
+HART_PARAMETRISED_TEST_WITH_TAGS ("VelvetNoise has an average density of one pulse per observation window in each channel", "[Signals][VelvetNoise]")
+{
+    using AudioBuffer = hart::AudioBuffer<float>;
+
+    const double intervalSeconds = HART_GENERATE_VALUE (1_ms, 2_ms, 5_ms);
+    HART_CAPTURE_VALUE (intervalSeconds);
+
+    const AudioBuffer audio = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise (1.0 / intervalSeconds))
+        .withDuration (1_s)
+        .processAndGetOutputAudio();
+
+    // For ternary samples, a window's squared RMS times its length is its pulse count.
+    const auto averageDensityIsCorrect = hart::windowed (audio)
+        .size (intervalSeconds)
+        .metric ([] (const AudioBuffer& window)
+        {
+            return hart::rms (window).apply ([&window] (double rms)
+            {
+                return rms * rms * window.getNumFrames();
+            }).collect();
+        })
+        .get (hart::allFloatsEqualTo (1.0, 1e-6), hart::mean());
+
+    HART_EXPECT_TRUE (averageDensityIsCorrect);
+}
+
+HART_PARAMETRISED_TEST_WITH_TAGS ("VelvetNoise emits one pulse per snapped interval at fractional frame spacing", "[Signals][VelvetNoise]")
+{
+    using hart::rms;
+    using hart::Slice;
+    using hart::allFloatsEqualTo;
+
+    const size_t interval = HART_GENERATE_VALUE (0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u);
+    HART_CAPTURE_VALUE (interval);
+
+    // At 44.1 kHz, ten 1 ms grid intervals span exactly 441 frames.
+    const size_t startFrame = interval * 441 / 10;
+    const size_t stopFrame = (interval + 1) * 441 / 10;
+    const double onePulseRms = 1.0 / std::sqrt (stopFrame - startFrame);
+
+    const AudioBuffer audio = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise())
+        .withSampleRate (44100_Hz)
+        .processAndGetOutputAudio();
+
+    HART_EXPECT_TRUE (
+        hart::rms (audio)
+            .at (Slice::frames (startFrame, stopFrame))
+            .get (allFloatsEqualTo (onePulseRms, 1e-6))
+        );
+}
+
+HART_PARAMETRISED_TEST_WITH_TAGS ("VelvetNoise - Denser pulses result in higher RMS", "[Signals][VelvetNoise]")
+{
+    using hart::rms;
+
+    using std::make_pair;
+    const std::pair<double, double> pulsesPerSecondPair = HART_GENERATE_VALUE (
+        make_pair (100.0, 1000.0),
+        make_pair (200.0, 250.0),
+        make_pair (500.0, 510.0)
+    );
+
+    HART_CAPTURE_VALUE (pulsesPerSecondPair.first);
+    HART_CAPTURE_VALUE (pulsesPerSecondPair.second);
+
+    const AudioBuffer audioA = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise (pulsesPerSecondPair.first))
+        .processAndGetOutputAudio();
+
+    const AudioBuffer audioB = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise (pulsesPerSecondPair.second))
+        .processAndGetOutputAudio();
+
+    HART_EXPECT_GT (rms (audioB), rms (audioA));
+}
+
+HART_TEST_WITH_TAGS ("VelvetNoise emits both polarities with approximately equal frequency", "[Signals][VelvetNoise]")
+{
+    using AudioBuffer = hart::AudioBuffer<float>;
+
+    const AudioBuffer audio = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise())
+        .withDuration (5_s)
+        .processAndGetOutputAudio();
+
+    const double differenceBetweenPositiveAndNegativeImpulsesCounts = std::abs (std::accumulate (audio[0], audio[0] + audio.getNumFrames(), 0.0));
+    HART_EXPECT_LT (differenceBetweenPositiveAndNegativeImpulsesCounts, 10.0);
+}
+
+HART_TEST_WITH_TAGS ("VelvetNoise has a broadband spectrum", "[Signals][VelvetNoise]")
+{
+    const AudioBuffer audio = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise())
+        .withDuration (2_s)
+        .processAndGetOutputAudio();
+
+    const hart::Spectrum spectrum (audio);
+
+    HART_EXPECT_GT (hart::spectralFlatness (spectrum).get(), 0.8);
+}
+
+HART_TEST_WITH_TAGS ("VelvetNoise channels have near-zero correlation", "[Signals][VelvetNoise]")
+{
+    using hart::channelCorrelation;
+    using hart::max;
+    using std::abs;
+
+    const AudioBuffer audio = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise())
+        .withInputChannels (5)
+        .withOutputChannels (5)
+        .processAndGetOutputAudio();
+
+    HART_EXPECT_LT (channelCorrelation (audio).apply (abs).get (max()), 0.05);
+}
+
+HART_PARAMETRISED_TEST_WITH_TAGS ("VelvetNoise - Identical seeds - identical signals", "[Signals][VelvetNoise]")
+{
+    const uint_fast32_t seed = HART_GENERATE_VALUE (0u, 123u, 456789u);
+    HART_CAPTURE_VALUE (seed);
+
+    const AudioBuffer audioA = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise (1000.0, seed))
+        .withInputChannels (5)
+        .withOutputChannels (5)
+        .processAndGetOutputAudio();
+
+    const AudioBuffer audioB = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise (1000.0, seed))
+        .withInputChannels (5)
+        .withOutputChannels (5)
+        .processAndGetOutputAudio();
+
+    HART_EXPECT_EQ (audioA, audioB);
+}
+
+HART_PARAMETRISED_TEST_WITH_TAGS ("VelvetNoise produces different signals for different seeds", "[Signals][VelvetNoise]")
+{
+    using std::make_pair;
+    const std::pair<uint_fast32_t, uint_fast32_t> seeds = HART_GENERATE_VALUE (
+        make_pair (0u, 1u),
+        make_pair (4242u, 6767u),
+        make_pair (123u, 987654u)
+
+    );
+ 
+    HART_CAPTURE_VALUE (seeds.first);
+    HART_CAPTURE_VALUE (seeds.second);
+
+    const AudioBuffer audioA = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise (1000.0, seeds.first))
+        .withInputChannels (5)
+        .withOutputChannels (5)
+        .processAndGetOutputAudio();
+
+    const AudioBuffer audioB = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise (1000.0, seeds.second))
+        .withInputChannels (5)
+        .withOutputChannels (5)
+        .processAndGetOutputAudio();
+
+    HART_EXPECT_NE (audioA, audioB);
+}
+
+HART_PARAMETRISED_TEST_WITH_TAGS ("VelvetNoise is invariant to render block size", "[Signals][VelvetNoise]")
+{
+    using std::make_pair;
+    const std::pair<size_t, size_t> blockSizes = HART_GENERATE_VALUE (
+        make_pair (17_frames, 127_frames),
+        make_pair (32_frames, 64_frames),
+        make_pair (128_frames, 512_frames)
+    );
+
+    HART_CAPTURE_VALUE (blockSizes.first);
+    HART_CAPTURE_VALUE (blockSizes.second);
+
+    const AudioBuffer audioA = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise())
+        .withBlockSize (blockSizes.first)
+        .processAndGetOutputAudio();
+
+    const AudioBuffer audioB = processAudioWith (Bypass())
+        .withInputSignal (VelvetNoise())
+        .withBlockSize (blockSizes.second)
+        .processAndGetOutputAudio();
+
+    HART_EXPECT_EQ (audioA, audioB);
 }
